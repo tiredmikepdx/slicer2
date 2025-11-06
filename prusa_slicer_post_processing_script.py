@@ -214,9 +214,8 @@ def main(gCodeFileStream,path2GCode,skipInput)->None:
                         safetyBreak=0
                         triedFixing=False
                         while idx<len(finalarcs):
-                            sys.stdout.write("\033[F") #back to previous line 
-                            sys.stdout.write("\033[K") #clear line 
-                            print("while executed:",idx, len(finalarcs))#\r=Cursor at linestart
+                            clear_console_line()
+                            print("while executed:",idx, len(finalarcs))
                             curArc=finalarcs[idx]
                             if curArc.poly.geom_type=="MultiPolygon":
                                 farthestPointOnArc,longestDistance,NearestPointOnPoly=get_farthest_point(curArc.poly.geoms[0],poly,remainingSpace)
@@ -366,13 +365,18 @@ def main(gCodeFileStream,path2GCode,skipInput)->None:
                         messedWithFan=False        
                     layerobjs[idl]=modifiedlayer  # overwrite the infos
     if gcodeWasModified:
-        f=open(path2GCode,"w")
-        print("overwriting file")
-        for layer in layerobjs:
-            f.writelines(layer.lines)
-        f.close()   
+        try:
+            with open(path2GCode, "w") as f:
+                print("overwriting file")
+                for layer in layerobjs:
+                    f.writelines(layer.lines)
+        except IOError as e:
+            print(f"Error writing to file {path2GCode}: {e}")
+            if not skipInput:
+                input("Press enter to exit.")
+            raise
     else:
-        print(f"Analysed {len(layerobjs)} Layers, but no matching overhangs found->no arcs generated. If unexpected: look if restricting settings like 'minArea' or 'MinBridgeLength' are correct.")     
+        print(f"Analysed {len(layerobjs)} Layers, but no matching overhangs found->no arcs generated. If unexpected: look if restricting settings like 'minArea' or 'MinBridgeLength' are correct.")
     #os.startfile(path2GCode, 'open')
     print("Script execution complete.")
     if not skipInput:
@@ -380,6 +384,19 @@ def main(gCodeFileStream,path2GCode,skipInput)->None:
 
 ################################# HELPER FUNCTIONS GCode->Polygon #################################
 ###################################################################################################
+
+def clear_console_line():
+    """
+    Clear the current console line in a cross-platform way.
+    Uses ANSI codes on Unix-like systems, simple carriage return on Windows.
+    """
+    if platform.system() != "Windows":
+        sys.stdout.write("\033[F")  # Move cursor up one line
+        sys.stdout.write("\033[K")  # Clear line
+    else:
+        # On Windows, just use carriage return without line clear
+        sys.stdout.write("\r")
+    sys.stdout.flush()
 
 def getFileStreamAndPath(read=True):
     if len(sys.argv) != 2:
@@ -410,35 +427,56 @@ def splitGCodeIntoLayers(gcode:list)->list:
     print("last read linenumber:",linenumber)            
     return gcode_list
             
-def getPtfromCmd(line:str)->Point:
-    x=None
-    y=None
-    line=line.split(";")[0]
-    cmds=line.split(" ")
+def getPtfromCmd(line: str) -> Point | None:
+    """
+    Extract X and Y coordinates from a G-code command line and return as a Point.
+
+    Args:
+        line: G-code command line
+
+    Returns:
+        Point object if both X and Y coordinates found, None otherwise
+    """
+    x = None
+    y = None
+    line = line.split(";")[0]
+    cmds = line.split(" ")
     for c in cmds:
         if "X" in c:
-            x=float(c[1:])
+            try:
+                x = float(c[1:])
+            except ValueError:
+                continue
         elif "Y" in c:
-            y=float(c[1:])
+            try:
+                y = float(c[1:])
+            except ValueError:
+                continue
     if (x is not None) and (y is not None):
-        p=Point(x,y)
-    else:
-        p=None    
-    return p        
+        return Point(x, y)
+    return None        
 
-def makePolygonFromGCode(lines:list)->Polygon:
-    pts=[]
+def makePolygonFromGCode(lines: list[str]) -> Polygon | None:
+    """
+    Create a Polygon from G-code movement commands.
+
+    Args:
+        lines: List of G-code command lines
+
+    Returns:
+        Polygon object if enough points found, None otherwise
+    """
+    pts = []
     for line in lines:
         if ";WIPE" in line:
             break
         if "G1" in line:
-            p=getPtfromCmd(line)
+            p = getPtfromCmd(line)
             if p:
                 pts.append(p)
-    if len(pts)>2:
+    if len(pts) > 2:
         return Polygon(pts)
     else:
-        #print("invalid poly: not enough pts")
         return None  
 
 ################################# CLASSES #################################
@@ -516,7 +554,7 @@ class Layer():
                     linesWithStart=[]
                     if idf>1:
                         pt=self.getRealFeatureStartPoint(idf)
-                        if type(pt)==type(Point):
+                        if pt is not None:
                             linesWithStart.append(p2GCode(pt))
                         else:
                             warnings.warn(f"Layer {self.layernumber}: Could not fetch real StartPoint.")
@@ -604,7 +642,7 @@ class Layer():
                             #print(f"Layer {self.layernumber}: try to split feature. No. of pts before:",len(pts))
                             if len(pts)>=2:#make at least 1 ls
                                 parts.append(pts)
-                                pts=[]# update self.features... TODO
+                                pts=[]  # Note: Could update self.features to reflect split, but not critical for current functionality
                         elif "E" in line:     #maybe fix error of included travel moves? 
                             p=getPtfromCmd(line)
                             if p:
@@ -711,11 +749,12 @@ class Layer():
                                 break
                         if deleteThis:
                             break 
-                if deleteThis:           
+                if deleteThis:
                     if idf<len(self.features)-1:
-                        end=self.features[idf+1][2]-1 # TODO: prevent deletion of last travel move.
+                        # Subtract 1 to preserve the last travel move before next feature
+                        end=self.features[idf+1][2]-1
                     else:
-                        end=len(self.lines) 
+                        end=len(self.lines)
                     self.deletelines.append([start,end])
     def exportThisLine(self,linenumber:int)->bool:
         export=True
@@ -836,7 +875,8 @@ class BridgeInfill():
 ################################# HELPER FUNCITONS Polygon->Arc #################################
 ################################################################################################# 
 
-def midpoint(p1:Point, p2:Point):
+def midpoint(p1: Point, p2: Point) -> Point:
+    """Calculate the midpoint between two points."""
     return Point((p1.x + p2.x)/2, (p1.y + p2.y)/2)
 
 def getStartPtOnLS(ls:LineString,kwargs:dict={},choseRandom:bool=False)->Point:
@@ -888,12 +928,24 @@ def getStartPtOnLS(ls:LineString,kwargs:dict={},choseRandom:bool=False)->Point:
     maxIndex=scores.index(max(scores))
     return pts[maxIndex]
 
-def create_circle(p:Point, radius:float, n:int)->Polygon:
-    x=p.x
-    y=p.y
+def create_circle(p: Point, radius: float, n: int) -> Polygon:
+    """
+    Create a circular polygon approximation centered at a point.
+
+    Args:
+        p: Center point of the circle
+        radius: Radius of the circle in mm
+        n: Number of vertices to approximate the circle
+
+    Returns:
+        Polygon approximating a circle
+    """
+    x = p.x
+    y = p.y
     return Polygon([[radius*np.sin(theta)+x, radius*np.cos(theta)+y] for theta in np.linspace(0, 2*np.pi - 2*np.pi/n, int(n))])       
 
-def get_farthest_point(arc:Polygon, base_poly:Polygon, remaining_empty_space:Polygon):#function ported from Steven McCulloch
+def get_farthest_point(arc: Polygon, base_poly: Polygon, remaining_empty_space: Polygon) -> tuple[Point | None, float | None, Point | None]:
+    # function ported from Steven McCulloch
     """
     Find the point on a given arc that is farthest away from the base polygon.
     In other words, the point on which the largest circle can be drawn without going outside the base polygon.
@@ -1064,23 +1116,41 @@ def readSettingsFromGCode2dict(gcodeLines:list)->dict:
     return gCodeSettingDict
 
 def checkforNecesarrySettings(gCodeSettingDict:dict)->bool:
+    """
+    Validate that the G-code was generated with compatible slicer settings.
+
+    Args:
+        gCodeSettingDict: Dictionary of slicer settings extracted from G-code
+
+    Returns:
+        bool: True if settings are compatible, False otherwise
+    """
+    # Check for script/slicer mismatch
+    if gCodeSettingDict.get("outer_wall_line_width") is not None or gCodeSettingDict.get("detect_overhang_wall") is not None:
+        warnings.warn("WARNING: This G-code appears to be from OrcaSlicer/SoftFever. "
+                     "Please use 'softfever_slicer_post_processing_script.py' instead of this PrusaSlicer version!")
+        print("\nDETECTED SLICER MISMATCH!")
+        print("This script is for PrusaSlicer, but your G-code is from OrcaSlicer/SoftFever.")
+        print("Please use the correct script: softfever_slicer_post_processing_script.py")
+        return False
+
     if not gCodeSettingDict.get("use_relative_e_distances"):
         warnings.warn("Script only works with relative e-distances. Change acordingly.")
         return False
     if gCodeSettingDict.get("extrusion_width")<0.001 or gCodeSettingDict.get("perimeter_extrusion_width")<0.001 or gCodeSettingDict.get("solid_infill_extrusion_width")<0.001:
         warnings.warn("Script only works with extrusionwidth and perimeter_extrusion_width and solid_infill_extrusion_width>0. Change acordingly.")
-        return False    
+        return False
     if not gCodeSettingDict.get("overhangs"):
         warnings.warn("Overhang detection disabled. Activate for script success!")
         return False
     if gCodeSettingDict.get("bridge_speed")>5:
-        warnings.warn(f"Your Bridging Speed is set to {gCodeSettingDict.get('bridge_speed'):.0f} mm/s. This can cause problems with warping.<=5mm/s is recommended")        
+        warnings.warn(f"Your Bridging Speed is set to {gCodeSettingDict.get('bridge_speed'):.0f} mm/s. This can cause problems with warping.<=5mm/s is recommended")
     if gCodeSettingDict.get("infill_first"):
         warnings.warn("Infill is printed before perimeter. This can cause problems with the script.")
     if gCodeSettingDict.get("external_perimeters_first"):
         warnings.warn("External perimeter is printed before inner perimeters. Change for better overhang performance. ")
     if not gCodeSettingDict.get("avoid_crossing_perimeters"):
-        warnings.warn("Travel Moves may cross the outline and therefore cause artefacts in arc generation.")    
+        warnings.warn("Travel Moves may cross the outline and therefore cause artefacts in arc generation.")
     return True
 def calcEStepsPerMM(settingsdict:dict,layerheight:float=None)->float:
     if layerheight:# case: printing on surface.

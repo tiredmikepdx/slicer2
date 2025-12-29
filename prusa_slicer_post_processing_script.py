@@ -713,7 +713,25 @@ class Layer():
                             break 
                 if deleteThis:           
                     if idf<len(self.features)-1:
-                        end=self.features[idf+1][2]-1 # TODO: prevent deletion of last travel move.
+                        end=self.features[idf+1][2]-1
+                        # prevent deletion of last travel moves.
+                        # Travel moves are G1/G0 without Extrusion.
+                        # We also preserve Z-hops and Feedrate changes appearing at the end.
+                        check_idx = end
+                        while check_idx > start:
+                            line = self.lines[check_idx]
+                            if not line.strip() or line.strip().startswith(";"):
+                                check_idx -= 1
+                                continue
+
+                            if "G1" in line or "G0" in line:
+                                if "E" in line:
+                                    break # Stop at extrusion/retraction
+                                else:
+                                    end = check_idx - 1 # Exclude this line from deletion
+                                    check_idx -= 1
+                            else:
+                                break
                     else:
                         end=len(self.lines) 
                     self.deletelines.append([start,end])
@@ -828,7 +846,7 @@ class Arc():
         return arc            
 
 class BridgeInfill():
-    def __init__(self,pts=[],id=random.randint(1,1e10)) -> None:
+    def __init__(self,pts=[],id=random.randint(1,int(1e10))) -> None:
         self.pts=pts
         self.deleteLater=False
         self.id=id
